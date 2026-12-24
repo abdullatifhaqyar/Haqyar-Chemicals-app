@@ -1,0 +1,232 @@
+<!doctype html>
+<html lang="ps" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#0f5c4d">
+<link rel="manifest" href="manifest.json">
+<link rel="icon" href="icon.png">
+<title>حقیار کمیکل</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#f3f5f4;color:#17211e;font:16px/1.5 system-ui,sans-serif}
+header{background:#0f5c4d;color:#fff;padding:12px 16px}
+header b{font-size:20px}
+main{max-width:520px;margin:auto;padding:12px 16px 40px}
+nav{display:grid;grid-template-columns:repeat(4,1fr);gap:6px}
+button{font:inherit;min-height:44px;border:1px solid #0f5c4d;border-radius:10px;background:#fff;color:#0f5c4d;padding:6px}
+button.on,button.main{background:#0f5c4d;color:#fff}
+label{display:block;margin-top:10px;font-size:14px}
+input,select{width:100%;font:inherit;min-height:44px;padding:8px;border:1px solid #9aa8a3;border-radius:10px;background:#fff}
+.row{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}
+.card{background:#fff;border-radius:12px;padding:10px;margin-top:8px}
+.err{color:#a11d1d}
+#msg{min-height:24px;margin:8px 0;font-weight:600}
+summary{min-height:44px;padding-top:10px}
+</style>
+</head>
+<body>
+<header><b>حقیار کمیکل</b><div id="status"></div></header>
+<main>
+<nav id="tabs"></nav>
+<form id="form"></form>
+<div id="msg" role="status"></div>
+<h3>نه دي لیږل شوي (Waiting)</h3>
+<div id="queue"></div>
+<button id="sync" style="width:100%;margin-top:8px">اوس یې ولیږه (Send now)</button>
+<details id="settings">
+<summary>تنظیمات (Settings)</summary>
+<label>Web app URL<input id="url" dir="ltr" placeholder="https://script.google.com/macros/s/.../exec"></label>
+<label>Password<input id="key" type="password" dir="ltr"></label>
+<button id="save" class="main" style="width:100%;margin-top:8px">Save and connect</button>
+</details>
+</main>
+<datalist id="saleNames"></datalist><datalist id="buyNames"></datalist>
+<datalist id="items"></datalist><datalist id="categories"></datalist>
+<script>
+const $ = id => document.getElementById(id);
+const load = (k, d) => { try { return JSON.parse(localStorage.getItem(k)) ?? d; } catch { return d; } };
+const store = (k, v) => localStorage.setItem(k, JSON.stringify(v));
+const ACCOUNTS = ['نغده افغانۍ','نغده ډالر','صراف ډالر','صراف افغانۍ'];
+const DAYS = ['یکشنبه','دو شنبه','سه شنبه','چهار شنبه','پنجشنبه','جمعه','شنبه'];
+
+// Field: [column, label, kind, extra]. kind: text, num, select
+const cash = (a, b, c, d, rate) => [
+  [a,'صراف ډالر','num'], [b,'صراف افغانۍ','num'],
+  [c,'نغده ډالر','num'], [d,'نغده افغانۍ','num'], [rate,'د ډالر نرخ','num']];
+const FORMS = {
+  sale: { title:'فروش', fields:[
+    ['G','بل/وصولي','select',['بل','وصولي','واپسي']], ['H','بل نمبر','text'],
+    ['I','نوم','text','saleNames'], ['L','جنس','text','items'], ['M','تفصیل','text'],
+    ['N','تعداد','num'], ['O','قیمت فی ($)','num'], ...cash('T','U','V','W','X')] },
+  purchase: { title:'خرید', fields:[
+    ['G','بل/وصولي','select',['بل','وصولي','واپسي']], ['H','بل نمبر','text'],
+    ['I','نوم','text','buyNames'], ['J','جنس','text','items'], ['K','تفصیل','text'],
+    ['L','تعداد','num'], ['M','قیمت فی ($)','num'], ...cash('R','S','T','U','V')] },
+  expense: { title:'مصرف', fields:[
+    ['F','کټګوري','text','categories'], ['G','تفصیل','text'],
+    ['H','مصرف (افغانۍ)','num'], ['I','راغلی (افغانۍ)','num'],
+    ['K','ډول','select',['کاروبار','شخصي']], ['L','حساب','select',['',...ACCOUNTS]],
+    ['M','د ډالر نرخ','num']] },
+  transfer: { title:'لیږد', fields:[
+    ['D','ډول','select',['لیږد / تبادله','پانګه','نور راغلي','نور تللي','پیل بیلانس']],
+    ['E','له حساب','select',['',...ACCOUNTS]], ['F','مقدار (وتلي)','num'],
+    ['G','ته حساب','select',['',...ACCOUNTS]], ['H','مقدار (ننوتلي)','num'], ['I','تفصیل','text']] }
+};
+let type = 'sale', busy = false;
+
+function today() {
+  const p = new Intl.DateTimeFormat('en-US-u-ca-persian-nu-latn',
+    {year:'numeric',month:'numeric',day:'numeric'}).formatToParts(new Date());
+  const g = t => parseInt(p.find(x => x.type === t).value, 10);
+  return { y:g('year'), m:g('month'), d:g('day') };
+}
+const latin = s => s.replace(/[۰-۹]/g, c => c.charCodeAt(0) - 1776)
+  .replace(/[٠-٩]/g, c => c.charCodeAt(0) - 1632).replace(/٫/g, '.').replace(/[,٬]/g, '').trim();
+
+function el(tag, props = {}, ...kids) {
+  const e = Object.assign(document.createElement(tag), props);
+  e.append(...kids); return e;
+}
+
+function draw() {
+  $('tabs').replaceChildren(...Object.entries(FORMS).map(([k, f]) =>
+    el('button', { type:'button', textContent:f.title, className:k === type ? 'on' : '',
+      onclick:() => { type = k; draw(); } })));
+  const t = today(), rate = load('lists', {}).rate || '';
+  const box = (name, label, value) =>
+    el('label', {}, label, el('input', { name, value, inputMode:'numeric', required:true }));
+  const nodes = [el('div', { className:'row' },
+    box('y','کال',t.y), box('m','میاشت',t.m), box('d','تاریخ',t.d))];
+  for (const [col, label, kind, extra] of FORMS[type].fields) {
+    let input;
+    if (kind === 'select') {
+      input = el('select', { name:col }, ...extra.map(o => el('option', { value:o, textContent:o || '—' })));
+    } else {
+      input = el('input', { name:col, autocomplete:'off' });
+      if (kind === 'num') input.inputMode = 'decimal';
+      if (extra) input.setAttribute('list', extra);
+      if (label === 'د ډالر نرخ') input.value = rate;
+    }
+    nodes.push(el('label', {}, label, input));
+  }
+  nodes.push(el('button', { className:'main', textContent:'ثبت کړه (Save)', style:'width:100%;margin-top:14px' }));
+  $('form').replaceChildren(...nodes);
+}
+
+function fillLists() {
+  const l = load('lists', {});
+  for (const k of ['saleNames','buyNames','items','categories'])
+    $(k).replaceChildren(...(l[k] || []).map(v => el('option', { value:v })));
+}
+
+function say(text, bad) { $('msg').textContent = text; $('msg').className = bad ? 'err' : ''; }
+
+$('form').onsubmit = ev => {
+  ev.preventDefault();
+  const raw = Object.fromEntries(new FormData(ev.target));
+  const data = {};
+  for (const [col, label, kind] of FORMS[type].fields) {
+    let v = raw[col].trim();
+    if (kind === 'num' && v !== '') {
+      v = Number(latin(v));
+      if (!Number.isFinite(v) || v < 0) return say(label + ': سمه شمېره ولیکئ', true);
+    }
+    data[col] = v;
+  }
+  const y = Number(latin(raw.y)), m = Number(latin(raw.m)), d = Number(latin(raw.d));
+  if (!(y > 1300 && m >= 1 && m <= 12 && d >= 1 && d <= 31)) return say('نېټه سمه نه ده', true);
+
+  if (type === 'sale' || type === 'purchase') {
+    const s = type === 'sale';
+    const [qty, price] = s ? [data.N, data.O] : [data.L, data.M];
+    const money = (s ? ['T','U','V','W'] : ['R','S','T','U']).map(c => Number(data[c]) || 0);
+    const rate = s ? data.X : data.V;
+    if (!data.I) return say('نوم ولیکئ', true);
+    if (data.G !== 'وصولي' && !(qty > 0 && price > 0)) return say('تعداد او قیمت ولیکئ', true);
+    if (data.G === 'وصولي' && !money.some(Boolean)) return say('د پیسو مقدار ولیکئ', true);
+    if ((money[1] || money[3]) && !(rate > 0)) return say('د ډالر نرخ ولیکئ', true);
+    if (!money.some(Boolean)) data[s ? 'X' : 'V'] = '';
+  }
+  if (type === 'expense' && !data.H && !data.I) return say('مقدار ولیکئ', true);
+  if (type === 'transfer' && !data.F && !data.H) return say('مقدار ولیکئ', true);
+
+  if (type === 'expense') Object.assign(data, { A:y, B:m, C:d });
+  else if (type === 'transfer') Object.assign(data, { A:y, B:m, C:d });
+  else Object.assign(data, { B:y, C:m, D:d });
+  const weekday = DAYS[new Date().getDay()];
+  const t = today(), isToday = y === t.y && m === t.m && d === t.d;
+  if (type === 'sale' || type === 'purchase') data.E = isToday ? weekday : '';
+  if (type === 'expense') data.D = isToday ? weekday : '';
+
+  const id = Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10);
+  const info = [data.I && type !== 'expense' ? data.I : data.G, data.L, data.J].filter(x => typeof x === 'string' && x).join(' · ');
+  store('queue', [...load('queue', []), { id, type, data, label:`${FORMS[type].title} ${y}/${m}/${d} ${info}` }]);
+  draw(); showQueue(); say('په موبایل کې خوندي شو ✓'); sync();
+};
+
+function showQueue() {
+  const q = load('queue', []);
+  $('status').textContent = (navigator.onLine ? 'آنلاین' : 'آفلاین') + ' · انتظار: ' + q.length;
+  $('queue').replaceChildren(...q.map(e => el('div', { className:'card' },
+    el('div', { textContent:e.label }),
+    el('div', { className:'err', textContent:e.error || '' }),
+    el('button', { type:'button', textContent:'ړنګ کړه (Delete)', onclick:() => {
+      if (!confirm('Delete this entry?')) return;
+      store('queue', load('queue', []).filter(x => x.id !== e.id)); showQueue();
+    } }))));
+}
+
+async function call(body) {
+  const c = load('config', {});
+  // text/plain keeps the request simple, so Apps Script accepts it
+  const r = await fetch(c.url, { method:'POST', headers:{'Content-Type':'text/plain;charset=utf-8'},
+    body:JSON.stringify({ ...body, key:c.key }) });
+  return r.json();
+}
+
+async function sync() {
+  if (busy || !navigator.onLine || !load('config', {}).url) return showQueue();
+  busy = true;
+  try {
+    for (const entry of load('queue', [])) {
+      const res = await call({ action:'add', entry });
+      const q = load('queue', []);
+      if (res.ok) { store('queue', q.filter(x => x.id !== entry.id)); say('شیټ ته ولیږل شو ✓'); }
+      else {
+        store('queue', q.map(x => x.id === entry.id ? { ...x, error:res.error } : x));
+        say(res.error, true); break;  // keep the order of entries
+      }
+      showQueue();
+    }
+  } catch { say('اتصال ونه شو. معلومات خوندي دي.', true); }
+  busy = false; showQueue();
+}
+
+async function refreshLists() {
+  if (!navigator.onLine || !load('config', {}).url) return;
+  try {
+    const res = await call({ action:'lists' });
+    if (res.ok) { store('lists', res.lists); fillLists(); }
+    else say(res.error, true);
+    return res.ok;
+  } catch { say('Could not connect. Check the URL.', true); }
+}
+
+$('save').onclick = async () => {
+  store('config', { url:$('url').value.trim(), key:$('key').value });
+  if (await refreshLists()) { say('Connected ✓'); $('settings').open = false; draw(); sync(); }
+};
+$('sync').onclick = sync;
+addEventListener('online', () => { sync(); refreshLists(); });
+addEventListener('offline', showQueue);
+document.addEventListener('visibilitychange', () => { if (!document.hidden) sync(); });
+
+$('url').value = load('config', {}).url || '';
+$('key').value = load('config', {}).key || '';
+$('settings').open = !load('config', {}).url;
+fillLists(); draw(); showQueue(); sync(); refreshLists();
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js');
+</script>
+</body>
+</html>
